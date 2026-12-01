@@ -30,10 +30,8 @@ public class BeerView extends View {
     // ---- tuning ----
     private static final float FULL = 0.84f;          // beer level when full (fraction of inside height)
     private static final float POUR_RATE = 0.40f;     // level per second while pouring
-    private static final float DRINK_GAIN = 0.012f;   // level per second per degree past the spill angle
-    private static final float DRINK_MAX = 0.30f;     // max level per second
-    private static final float VIEW_TILT = 40f;       // tilting back this far is just "looking at it"
-    private static final float MAX_SURFACE_TILT = 55f;
+    private static final float OUTFLOW = 4.0f;        // how fast beer above the lip pours out
+    private static final float MAX_FLOW = 1.2f;       // fraction of the mug per second, at most
     private static final int BUBBLES = 55;
 
     private final Random rnd = new Random();
@@ -54,9 +52,9 @@ public class BeerView extends View {
     private boolean haveAccel = false;
 
     // surface orientation, u = (sin a, -cos a) is "up" in canvas coords
-    private float angle = 0f, angleVel = 0f, targetAngle = 0f, sensorAngle = 0f;
-    private int pourSide = 1;           // +1 = beer leaves through the top-right corner, -1 = top-left
+    private float angle = 0f, angleVel = 0f, sensorAngle = 0f;
     private float spillAmt = 0f;        // 0..1 strength of the stream leaving the mug
+    private float lipX, lipSide = -1f;  // the rim corner the beer is pouring over (-1 left, +1 right)
     private float ux = 0f, uy = -1f;
     private float ripple = 0f, time = 0f;
 
@@ -332,19 +330,10 @@ public class BeerView extends View {
         ay += (y - ay) * k;
         az += (z - az) * k;
 
-        // Surface follows sideways tilt only while the phone is roughly upright,
-        // so it never flips when the phone is tipped back or lying flat.
+        // The surface is always level with the real world: perpendicular to gravity as seen in
+        // the plane of the screen. If the phone lies almost flat, keep the last direction.
         float inPlane = (float) Math.sqrt(ax * ax + ay * ay);
-        if (ay > 0f && inPlane > 2.5f) {
-            float roll = (float) Math.atan2(ax, ay);
-            float lim = (float) Math.toRadians(MAX_SURFACE_TILT);
-            sensorAngle = Math.max(-lim, Math.min(lim, roll));
-        } else if (ay <= 0f) {
-            sensorAngle *= 0.98f;
-        }
-        // which top corner of the screen is lower: right edge down -> ax < 0
-        if (ax < -0.8f) pourSide = 1;
-        else if (ax > 0.8f) pourSide = -1;
+        if (inPlane > 1.5f) sensorAngle = (float) Math.atan2(ax, ay);
     }
 
     @Override
@@ -367,24 +356,21 @@ public class BeerView extends View {
 
     private void step(float dt) {
         time += dt;
-        // While beer is leaving, the surface leans up to the lip on the pouring side;
-        // otherwise it simply stays level with the real world.
-        targetAngle = sensorAngle;
-        if (drinkRate > 0f) {
-            float w = ix1 - ix0, h = iy1 - iy0;
-            float lip = (float) Math.atan(2f * (1f - level) * h / w) + 0.05f;
-            float lim = (float) Math.toRadians(80);
-            targetAngle = -pourSide * Math.min(lim, Math.max(Math.abs(sensorAngle), lip));
-        }
-        spillAmt += ((drinkRate > 0f ? 0.35f + 0.65f * drinkRate / DRINK_MAX : 0f) - spillAmt) * Math.min(1f, dt * 8f);
-        // gently damped spring: a small slosh, no wild swinging
-        float diff = targetAngle - angle;
-        angleVel += (diff * 70f - angleVel * 12f) * dt;
-        angle += angleVel * dt;
+        // gently damped spring so the beer lags the glass a little (slosh), then settles level
+        float diff = wrap(sensorAngle - angle);
+        angleVel += (diff * 90f - angleVel * 13f) * dt;
+        angle = wrap(angle + angleVel * dt);
         ux = (float) Math.sin(angle);
         uy = (float) -Math.cos(angle);
         ripple = ripple * (float) Math.exp(-2.5 * dt) + Math.min(1f, Math.abs(angleVel) * 0.15f) * dt * 6f;
         ripple = Math.min(ripple, 1f);
+
+        // The lower of the two rim corners is the lip the beer can leave over.
+        float dl = ix0 * ux + iy0 * uy, dr = ix1 * ux + iy0 * uy;
+        lipSide = dl <= dr ? -1f : 1f;
+        lipX = lipSide < 0 ? ix0 : ix1;
+        float interior = (ix1 - ix0) * (iy1 - iy0);
+        float holdable = areaBelow(Math.min(dl, dr)) / interior;   // most the mug can hold at this tilt
 
         drinkRate = 0f;
         if (pouring) {
@@ -394,24 +380,17 @@ public class BeerView extends View {
                 pouring = false;
                 hintAlpha = hasDrunk ? 0f : 1f;
             }
-        } else if (level > 0f && haveAccel) {
-            float mag = (float) Math.sqrt(ax * ax + ay * ay + az * az);
-            if (mag > 1f) {
-                // how far the top of the phone is tipped from straight up (any direction)
-                float tilt = (float) Math.toDegrees(Math.acos(Math.max(-1f, Math.min(1f, ay / mag))));
-                float roll = Math.abs((float) Math.toDegrees(sensorAngle));
-                float effective = Math.max(roll, tilt - VIEW_TILT);
-                // angle at which beer at this level reaches the rim
-                float w = ix1 - ix0, h = iy1 - iy0;
-                float spill = (float) Math.toDegrees(Math.atan(2f * (1f - level) * h / w)) + 6f;
-                if (effective > spill) {
-                    drinkRate = Math.min(DRINK_MAX, (effective - spill) * DRINK_GAIN);
-                }
-            }
-            if (drinkRate > 0f) {
+        } else if (level > 0f) {
+            float excess = level - holdable;
+            if (excess > 0f) {
+                // only the beer above the lip pours out, faster the more is above it
+                float flow = Math.min(MAX_FLOW, OUTFLOW * excess + 0.04f);
+                float next = Math.max(Math.max(0f, holdable), level - flow * dt);
+                drinkRate = (level - next) / dt;
+                level = next;
                 hasDrunk = true;
-                level = Math.max(0f, level - drinkRate * dt);
-                foam = Math.max(0.15f, foam - drinkRate * 1.6f * dt);
+                foam = Math.max(0.15f, foam - drinkRate * 2f * dt);
+                if (level < 0.002f) level = 0f;
                 if (level <= 0f && !counted) {
                     counted = true;
                     beers++;
@@ -421,8 +400,16 @@ public class BeerView extends View {
                 foam -= (foam - 0.5f) * 0.05f * dt;
             }
         }
+        float targetSpill = drinkRate > 0.005f ? Math.min(1f, 0.25f + drinkRate / 0.6f) : 0f;
+        spillAmt += (targetSpill - spillAmt) * Math.min(1f, dt * (targetSpill > spillAmt ? 14f : 5f));
         if (hasDrunk) hintAlpha = Math.max(0f, hintAlpha - dt * 1.5f);
-        sounds.glug(drinkRate / DRINK_MAX);
+        sounds.glug(Math.min(1f, drinkRate / 0.5f));
+    }
+
+    private static float wrap(float a) {
+        while (a > Math.PI) a -= (float) (2 * Math.PI);
+        while (a < -Math.PI) a += (float) (2 * Math.PI);
+        return a;
     }
 
     // ------------------------------------------------------------------ geometry
@@ -506,7 +493,8 @@ public class BeerView extends View {
 
             // beer body with a wavy surface
             float deep = iy1;
-            beerPaint.setShader(new LinearGradient(0, sy, 0, deep,
+            float hh = (iy1 - iy0) * 0.9f;
+            beerPaint.setShader(new LinearGradient(sx, sy, sx - ux * hh, sy - uy * hh,
                     new int[]{Color.rgb(252, 196, 52), Color.rgb(230, 146, 16), Color.rgb(176, 92, 6)},
                     new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
             path.reset();
@@ -536,72 +524,81 @@ public class BeerView extends View {
         if (running) postInvalidateOnAnimation();
     }
 
-    /** Beer pouring over the rim on the low side and off the screen through that top corner. */
+    /** Beer leaving over the lip and falling under real gravity (toward whichever way is down). */
     private void drawSpill(Canvas canvas) {
         if (spillAmt < 0.02f) return;
-        int side = pourSide;
-        float lx = (side > 0 ? mx1 : mx0) - side * wall * 0.4f;
-        float ly = my0 - wall * 0.2f;
-        float ex = side > 0 ? W + 40 * dp : -40 * dp, ey = -40 * dp;
-        float qx = lx + side * (mx1 - mx0) * 0.12f, qy = ly * 0.55f;
-        float baseW = 15f * dp * (0.4f + 0.6f * spillAmt);
+        float tx = -uy, ty = ux;
+        // tangent pointing away from the mug at the lip
+        if (tx * lipSide < 0) { tx = -tx; ty = -ty; }
+        float sx0 = lipX + lipSide * wall * 0.6f, sy0 = my0 - wall * 0.1f;
+        float v0 = (50f + 230f * spillAmt) * dp;     // speed leaving the lip
+        float g = 2200f * dp;                        // gravity, pixels/s^2, along -u
+        float gx = -ux * g, gy = -uy * g;
+        float baseW = (3f + 13f * spillAmt) * dp;
 
-        int n = 28;
+        int n = 40;
         float[] px = new float[n], py = new float[n], nx = new float[n], ny = new float[n], hw = new float[n];
+        float sMax = 1.4f;
+        int count = 0;
         for (int i = 0; i < n; i++) {
-            float t = (float) i / (n - 1), it = 1 - t;
-            px[i] = it * it * lx + 2 * it * t * qx + t * t * ex;
-            py[i] = it * it * ly + 2 * it * t * qy + t * t * ey;
-            float dx = 2 * it * (qx - lx) + 2 * t * (ex - qx);
-            float dy = 2 * it * (qy - ly) + 2 * t * (ey - qy);
-            float m = (float) Math.sqrt(dx * dx + dy * dy);
-            nx[i] = -dy / m;
-            ny[i] = dx / m;
-            float wob = (float) Math.sin(t * 14f - time * 20f) * 0.12f;
-            hw[i] = baseW * (1f - 0.45f * t) * (1f + wob);
+            float t = sMax * i / (n - 1);
+            float vx = tx * v0 + gx * t, vy = ty * v0 + gy * t;
+            px[i] = sx0 + tx * v0 * t + 0.5f * gx * t * t;
+            py[i] = sy0 + ty * v0 * t + 0.5f * gy * t * t;
+            float m = (float) Math.sqrt(vx * vx + vy * vy);
+            nx[i] = -vy / m;
+            ny[i] = vx / m;
+            // the stream thins as it speeds up (same flow, faster = narrower)
+            float thin = (float) Math.sqrt(v0 / Math.max(v0, m));
+            float wob = 1f + (float) Math.sin(t * 25f - time * 22f) * 0.10f;
+            hw[i] = baseW * Math.max(0.35f, thin) * wob;
+            count = i + 1;
+            if (px[i] < -60 * dp || px[i] > W + 60 * dp || py[i] < -60 * dp || py[i] > H + 60 * dp) break;
         }
+        if (count < 2) return;
         path.reset();
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < count; i++) {
             float x = px[i] + nx[i] * hw[i], y = py[i] + ny[i] * hw[i];
             if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
         }
-        for (int i = n - 1; i >= 0; i--) path.lineTo(px[i] - nx[i] * hw[i], py[i] - ny[i] * hw[i]);
+        for (int i = count - 1; i >= 0; i--) path.lineTo(px[i] - nx[i] * hw[i], py[i] - ny[i] * hw[i]);
         path.close();
-        p.setShader(new LinearGradient(lx, ly, ex, ey,
-                new int[]{Color.rgb(250, 200, 70), Color.rgb(232, 150, 18), Color.rgb(210, 125, 10)},
-                new float[]{0f, 0.4f, 1f}, Shader.TileMode.CLAMP));
+        int a = (int) (255 * Math.min(1f, spillAmt * 2.5f));
+        p.setShader(new LinearGradient(px[0], py[0], px[count - 1], py[count - 1],
+                new int[]{Color.argb(a, 250, 200, 70), Color.argb(a, 234, 152, 20), Color.argb(a, 214, 128, 10)},
+                new float[]{0f, 0.35f, 1f}, Shader.TileMode.CLAMP));
         canvas.drawPath(path, p);
         p.setShader(null);
 
-        // glossy highlight along the stream
+        // glossy highlight
         p.setStyle(Paint.Style.STROKE);
         p.setStrokeCap(Paint.Cap.ROUND);
-        p.setStrokeWidth(baseW * 0.25f);
-        p.setColor(Color.argb((int) (90 * spillAmt), 255, 245, 210));
+        p.setStrokeWidth(Math.max(1f, baseW * 0.25f));
+        p.setColor(Color.argb((int) (100 * spillAmt), 255, 245, 210));
         path.reset();
-        for (int i = 1; i < n - 2; i++) {
+        for (int i = 1; i < count - 1; i++) {
             float x = px[i] + nx[i] * hw[i] * 0.35f, y = py[i] + ny[i] * hw[i] * 0.35f;
             if (i == 1) path.moveTo(x, y); else path.lineTo(x, y);
         }
         canvas.drawPath(path, p);
         p.setStyle(Paint.Style.FILL);
 
-        // droplets and foam flecks travelling with the stream
+        // droplets riding the stream
         Random r = new Random(9);
-        for (int i = 0; i < 16; i++) {
-            float t = (time * 1.7f + i / 16f) % 1f;
-            float it = 1 - t;
-            float x = it * it * lx + 2 * it * t * qx + t * t * ex;
-            float y = it * it * ly + 2 * it * t * qy + t * t * ey;
-            int k = Math.min(n - 1, (int) (t * (n - 1)));
-            float off = (r.nextFloat() - 0.5f) * hw[k] * 3f;
-            float rad = (1.5f + r.nextFloat() * 3f) * dp * spillAmt;
+        float sEnd = sMax * (count - 1) / (n - 1);
+        for (int i = 0; i < 14; i++) {
+            float t = ((time * 0.9f + i / 14f) % 1f) * sEnd;
+            float x = sx0 + tx * v0 * t + 0.5f * gx * t * t;
+            float y = sy0 + ty * v0 * t + 0.5f * gy * t * t;
+            int k = Math.min(count - 1, (int) (t / sMax * (n - 1)));
+            float off = (r.nextFloat() - 0.5f) * hw[k] * 3.2f;
+            float rad = (1.2f + r.nextFloat() * 2.5f) * dp * (0.4f + 0.6f * spillAmt);
             p.setColor(i % 4 == 0 ? Color.argb(200, 255, 248, 230) : Color.argb(220, 238, 160, 25));
             canvas.drawCircle(x + nx[k] * off, y + ny[k] * off, rad, p);
         }
-        // foam at the lip
-        p.setColor(Color.argb((int) (200 * spillAmt), 255, 248, 232));
-        canvas.drawCircle(lx, ly, baseW * 0.8f, p);
+        // a little foam curling over the lip
+        p.setColor(Color.argb((int) (210 * spillAmt), 255, 248, 232));
+        canvas.drawCircle(sx0 - lipSide * wall * 0.3f, sy0, baseW * 0.9f + 2 * dp, p);
     }
 
     private void drawFoam(Canvas canvas, float sx, float sy, float tx, float ty, float span, float amp) {
@@ -638,17 +635,22 @@ public class BeerView extends View {
     }
 
     private void respawnBubble(int i, float d, boolean anywhere) {
-        float x = ix0 + innerRadius * 0.5f + rnd.nextFloat() * (ix1 - ix0 - innerRadius);
-        float y = anywhere ? iy0 + rnd.nextFloat() * (iy1 - iy0) : iy1 - rnd.nextFloat() * 6 * dp;
-        bx[i] = x;
-        by[i] = y;
+        float bxv = ix0 + rnd.nextFloat() * (ix1 - ix0), byv = iy1 - rnd.nextFloat() * 8 * dp, best = Float.MAX_VALUE;
+        for (int k = 0; k < 5; k++) {
+            float x = ix0 + innerRadius * 0.5f + rnd.nextFloat() * (ix1 - ix0 - innerRadius);
+            float y = iy0 + rnd.nextFloat() * (iy1 - iy0);
+            float dot = x * ux + y * uy;
+            if (dot < d - 6 * dp && dot < best) { best = dot; bxv = x; byv = y; }
+        }
+        bx[i] = bxv;
+        by[i] = byv;
         br[i] = (0.7f + rnd.nextFloat() * 1.8f) * dp;
         bs[i] = (30f + rnd.nextFloat() * 70f) * dp;
         bp[i] = rnd.nextFloat() * 6.28f;
     }
 
     private void drawBubbles(Canvas canvas, float d, float dt) {
-        if (!bubblesInit) {
+        if (!bubblesInit && level > 0.2f) {
             for (int i = 0; i < BUBBLES; i++) respawnBubble(i, d, true);
             bubblesInit = true;
         }
@@ -659,7 +661,7 @@ public class BeerView extends View {
             // bubbles rise straight up in the real world
             by[i] += uy * bs[i] * dt;
             bx[i] += ux * bs[i] * dt + (float) Math.sin(bp[i]) * 4f * dp * dt;
-            if (bx[i] * ux + by[i] * uy > d - br[i] || by[i] < iy0) {
+            if (bx[i] * ux + by[i] * uy > d - br[i] || by[i] < iy0 || by[i] > iy1 || bx[i] < ix0 || bx[i] > ix1) {
                 respawnBubble(i, d, false);
                 continue;
             }
@@ -679,7 +681,7 @@ public class BeerView extends View {
             textPaint.setAlpha(a);
             subTextPaint.setAlpha(a);
             canvas.drawText("Tilt to drink 🍺", cx, ty, textPaint);
-            canvas.drawText("Tip the top of the phone toward your mouth", cx, ty + 30 * dp, subTextPaint);
+            canvas.drawText("Tip it like a real mug", cx, ty + 30 * dp, subTextPaint);
             textPaint.setAlpha(255);
             subTextPaint.setAlpha(235);
         }
