@@ -2,11 +2,14 @@ package com.maged.tiltbeer;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.media.AudioFormat;
@@ -18,62 +21,69 @@ import android.view.View;
 import java.util.Random;
 
 /**
- * The whole screen is a pint of beer. The liquid surface stays level with real gravity
- * (with a little slosh), bubbles rise, and tipping the top of the phone toward your mouth
- * drains it. Tap or shake to pour a fresh one.
+ * A glass beer mug sits on a bar counter. The mug and the bar are static images, rendered once.
+ * The beer inside the mug stays level with real gravity, bubbles rise and the head settles.
+ * Tip the phone toward your mouth (or sideways past the rim) to drink. Tap or shake to pour another.
  */
 public class BeerView extends View {
 
     // ---- tuning ----
-    private static final float POUR_RATE = 0.45f;          // fill per second while refilling
-    private static final float DRINK_GAIN = 0.008f;        // fill per second per degree past threshold
-    private static final float DRINK_MAX = 0.40f;          // max fill per second
-    private static final int BUBBLES = 48;
+    private static final float FULL = 0.84f;          // beer level when full (fraction of inside height)
+    private static final float POUR_RATE = 0.40f;     // level per second while pouring
+    private static final float DRINK_GAIN = 0.012f;   // level per second per degree past the spill angle
+    private static final float DRINK_MAX = 0.30f;     // max level per second
+    private static final float VIEW_TILT = 40f;       // tilting back this far is just "looking at it"
+    private static final float MAX_SURFACE_TILT = 55f;
+    private static final int BUBBLES = 40;
 
     private final Random rnd = new Random();
     private final float dp;
 
-    // screen
     private int W, H;
 
-    // filtered accelerometer (device coords, points "up" when still)
+    // static artwork
+    private Bitmap background, glass;
+
+    // mug geometry
+    private float ix0, iy0, ix1, iy1;   // inside of the mug (where beer can be)
+    private float innerRadius;
+    private final Path innerClip = new Path();
+
+    // filtered accelerometer (device coords; points "up" when still)
     private float ax = 0f, ay = 9.8f, az = 0f;
     private boolean haveAccel = false;
 
-    // liquid surface orientation: up vector u = (sin a, -cos a) in canvas coords
+    // surface orientation, u = (sin a, -cos a) is "up" in canvas coords
     private float angle = 0f, angleVel = 0f, targetAngle = 0f;
     private float ux = 0f, uy = -1f;
+    private float ripple = 0f, time = 0f;
 
     // state
-    private float fill = 0f;       // 0..1 of screen area
-    private float foam = 0f;       // 0..1 head size
-    private boolean refilling = true;
+    private float level = 0f;          // 0..1 of inside height (area-equivalent)
+    private float foam = 0f;           // 0..1
+    private boolean pouring = true;
     private boolean hasDrunk = false;
-    private boolean countedThisGlass = false;
+    private boolean counted = false;
     private float drinkRate = 0f;
     private int beers;
     private float hintAlpha = 1f;
-    private float foamPhase = 0f;
 
-    // shake detection
     private long lastShakeHit = 0;
     private int shakeHits = 0;
 
-    // bubbles
     private final float[] bx = new float[BUBBLES], by = new float[BUBBLES];
     private final float[] br = new float[BUBBLES], bs = new float[BUBBLES], bp = new float[BUBBLES];
     private boolean bubblesInit = false;
 
-    // drawing
+    private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint beerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint foamPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint foamDotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint foamCellPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bubblePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint bgPaint = new Paint();
-    private final Paint glassPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint streamPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint subTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Path path = new Path();
 
     private long lastFrame = 0;
@@ -88,25 +98,21 @@ public class BeerView extends View {
         prefs = ctx.getSharedPreferences("tiltbeer", Context.MODE_PRIVATE);
         beers = prefs.getInt("beers", 0);
 
-        foamPaint.setColor(Color.rgb(255, 248, 231));
-        foamDotPaint.setColor(Color.argb(70, 210, 190, 150));
-        foamDotPaint.setStyle(Paint.Style.STROKE);
-        foamDotPaint.setStrokeWidth(1.2f * dp);
-        bubblePaint.setColor(Color.argb(110, 255, 255, 240));
-        glassPaint.setColor(Color.argb(28, 255, 255, 255));
-        streamPaint.setColor(Color.rgb(240, 170, 20));
+        foamCellPaint.setStyle(Paint.Style.STROKE);
+        foamCellPaint.setStrokeWidth(1.1f * dp);
+        foamCellPaint.setColor(Color.argb(60, 190, 165, 120));
+        bubblePaint.setColor(Color.argb(150, 255, 245, 200));
+        streamPaint.setColor(Color.rgb(236, 160, 22));
 
         textPaint.setColor(Color.WHITE);
         textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setTypeface(Typeface.DEFAULT_BOLD);
-        textPaint.setTextSize(30 * dp);
-        textPaint.setShadowLayer(6 * dp, 0, 2 * dp, Color.argb(160, 0, 0, 0));
-        subTextPaint.setColor(Color.argb(230, 255, 255, 255));
+        textPaint.setTextSize(28 * dp);
+        textPaint.setShadowLayer(6 * dp, 0, 2 * dp, Color.argb(180, 0, 0, 0));
+        subTextPaint.setColor(Color.argb(235, 255, 240, 220));
         subTextPaint.setTextAlign(Paint.Align.CENTER);
-        subTextPaint.setTextSize(17 * dp);
-        subTextPaint.setShadowLayer(4 * dp, 0, 1 * dp, Color.argb(160, 0, 0, 0));
-
-        setKeepScreenOn(true);
+        subTextPaint.setTextSize(16 * dp);
+        subTextPaint.setShadowLayer(4 * dp, 0, 1 * dp, Color.argb(180, 0, 0, 0));
     }
 
     // ------------------------------------------------------------------ lifecycle
@@ -115,7 +121,7 @@ public class BeerView extends View {
         running = true;
         lastFrame = 0;
         sounds.init();
-        if (refilling) sounds.fizz();
+        if (pouring) sounds.fizz();
         postInvalidateOnAnimation();
     }
 
@@ -132,9 +138,172 @@ public class BeerView extends View {
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         W = w;
         H = h;
-        bgPaint.setShader(new LinearGradient(0, 0, 0, h,
-                Color.rgb(48, 44, 40), Color.rgb(14, 13, 12), Shader.TileMode.CLAMP));
+        if (w == 0 || h == 0) return;
+        layoutMug();
+        background = renderBackground();
+        glass = renderGlass();
         bubblesInit = false;
+    }
+
+    // mug outline (shared by both renderers)
+    private float mx0, my0, mx1, my1, wall, base, counterY;
+
+    private void layoutMug() {
+        float bw = Math.min(W * 0.56f, H * 0.36f);
+        float bh = bw * 1.42f;
+        float cx = W * 0.46f;
+        mx0 = cx - bw / 2f;
+        mx1 = cx + bw / 2f;
+        my1 = H * 0.72f;
+        my0 = my1 - bh;
+        wall = bw * 0.045f;
+        base = bh * 0.10f;
+        counterY = my1 + 2 * dp;
+
+        ix0 = mx0 + wall;
+        ix1 = mx1 - wall;
+        iy0 = my0 + wall * 0.6f;
+        iy1 = my1 - base;
+        innerRadius = bw * 0.07f;
+        innerClip.reset();
+        innerClip.addRoundRect(new RectF(ix0, iy0, ix1, iy1),
+                new float[]{0, 0, 0, 0, innerRadius, innerRadius, innerRadius, innerRadius},
+                Path.Direction.CW);
+    }
+
+    // ------------------------------------------------------------------ static artwork
+
+    private Bitmap renderBackground() {
+        Bitmap b = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(b);
+        // back wall
+        p.setShader(new LinearGradient(0, 0, 0, counterY,
+                Color.rgb(46, 30, 18), Color.rgb(20, 12, 7), Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, W, counterY, p);
+        // warm light behind the mug
+        float gx = (mx0 + mx1) / 2f, gy = (my0 + my1) / 2f;
+        p.setShader(new RadialGradient(gx, gy, W * 0.8f,
+                Color.argb(110, 255, 170, 70), Color.argb(0, 255, 170, 70), Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, W, counterY, p);
+        // bar counter
+        p.setShader(new LinearGradient(0, counterY, 0, H,
+                Color.rgb(112, 70, 38), Color.rgb(48, 28, 14), Shader.TileMode.CLAMP));
+        c.drawRect(0, counterY, W, H, p);
+        p.setShader(null);
+        // counter edge highlight
+        p.setColor(Color.argb(90, 255, 210, 150));
+        c.drawRect(0, counterY, W, counterY + 2 * dp, p);
+        // wood grain
+        Random r = new Random(11);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(1.2f * dp);
+        for (int i = 0; i < 26; i++) {
+            float y = counterY + 6 * dp + r.nextFloat() * (H - counterY);
+            p.setColor(Color.argb(20 + r.nextInt(30), 20, 10, 4));
+            path.reset();
+            path.moveTo(0, y);
+            for (float x = 0; x <= W; x += 30 * dp) {
+                path.lineTo(x, y + (float) Math.sin(x / (70 * dp) + i) * 3 * dp);
+            }
+            c.drawPath(path, p);
+        }
+        p.setStyle(Paint.Style.FILL);
+        // shadow under the mug
+        float sw = (mx1 - mx0) * 0.75f;
+        p.setShader(new RadialGradient(gx, counterY + 6 * dp, sw,
+                Color.argb(150, 0, 0, 0), Color.argb(0, 0, 0, 0), Shader.TileMode.CLAMP));
+        c.save();
+        c.scale(1f, 0.18f, gx, counterY + 6 * dp);
+        c.drawCircle(gx, counterY + 6 * dp, sw, p);
+        c.restore();
+        p.setShader(null);
+        return b;
+    }
+
+    /** The glass itself, drawn over the beer: tinted glass, thick base, rim, handle and highlights. */
+    private Bitmap renderGlass() {
+        Bitmap b = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(b);
+        float bw = mx1 - mx0, bh = my1 - my0;
+        float outerR = bw * 0.09f;
+
+        // handle (behind-ish, but drawn as thick glass)
+        float hx0 = mx1 - wall, hy0 = my0 + bh * 0.16f, hy1 = my1 - bh * 0.22f;
+        float hw = bw * 0.30f, ht = bw * 0.11f;
+        RectF hr = new RectF(hx0 - hw * 0.2f, hy0, hx0 + hw, hy1);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeCap(Paint.Cap.ROUND);
+        p.setStrokeWidth(ht);
+        p.setColor(Color.argb(70, 235, 240, 235));
+        c.drawRoundRect(hr, hw * 0.55f, hw * 0.55f, p);
+        p.setStrokeWidth(ht * 0.22f);
+        p.setColor(Color.argb(150, 255, 255, 255));
+        RectF hr2 = new RectF(hr.left + ht * 0.25f, hr.top + ht * 0.25f, hr.right + ht * 0.15f, hr.bottom - ht * 0.25f);
+        c.drawRoundRect(hr2, hw * 0.5f, hw * 0.5f, p);
+        p.setStyle(Paint.Style.FILL);
+
+        // body tint
+        RectF body = new RectF(mx0, my0, mx1, my1);
+        Path outer = new Path();
+        outer.addRoundRect(body, new float[]{wall, wall, wall, wall, outerR, outerR, outerR, outerR}, Path.Direction.CW);
+        p.setColor(Color.argb(26, 220, 235, 230));
+        c.drawPath(outer, p);
+
+        // side walls
+        p.setShader(new LinearGradient(mx0, 0, mx0 + wall, 0,
+                Color.argb(120, 255, 255, 255), Color.argb(40, 220, 235, 230), Shader.TileMode.CLAMP));
+        c.drawRect(mx0, my0, mx0 + wall, my1 - outerR, p);
+        p.setShader(new LinearGradient(mx1 - wall, 0, mx1, 0,
+                Color.argb(40, 220, 235, 230), Color.argb(110, 255, 255, 255), Shader.TileMode.CLAMP));
+        c.drawRect(mx1 - wall, my0, mx1, my1 - outerR, p);
+        p.setShader(null);
+
+        // thick base
+        c.save();
+        c.clipPath(outer);
+        p.setShader(new LinearGradient(0, iy1, 0, my1,
+                Color.argb(110, 235, 245, 240), Color.argb(60, 200, 215, 210), Shader.TileMode.CLAMP));
+        c.drawRect(mx0, iy1, mx1, my1, p);
+        p.setShader(null);
+        p.setColor(Color.argb(140, 255, 255, 255));
+        c.drawRect(ix0 + innerRadius, iy1 - 1 * dp, ix1 - innerRadius, iy1 + 1 * dp, p);
+        c.restore();
+
+        // panel facets
+        p.setColor(Color.argb(22, 255, 255, 255));
+        int panels = 6;
+        for (int i = 1; i < panels; i++) {
+            float x = ix0 + (ix1 - ix0) * i / panels;
+            c.drawRect(x - 0.8f * dp, my0 + bh * 0.08f, x + 0.8f * dp, iy1 - bh * 0.02f, p);
+        }
+
+        // long highlights
+        p.setShader(new LinearGradient(0, my0, 0, my1,
+                Color.argb(120, 255, 255, 255), Color.argb(10, 255, 255, 255), Shader.TileMode.CLAMP));
+        c.drawRoundRect(new RectF(mx0 + bw * 0.10f, my0 + bh * 0.06f, mx0 + bw * 0.16f, my1 - bh * 0.16f),
+                bw * 0.03f, bw * 0.03f, p);
+        p.setShader(new LinearGradient(0, my0, 0, my1,
+                Color.argb(70, 255, 255, 255), Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP));
+        c.drawRoundRect(new RectF(mx0 + bw * 0.20f, my0 + bh * 0.06f, mx0 + bw * 0.225f, my1 - bh * 0.30f),
+                bw * 0.02f, bw * 0.02f, p);
+        c.drawRoundRect(new RectF(mx1 - bw * 0.12f, my0 + bh * 0.10f, mx1 - bw * 0.095f, my1 - bh * 0.20f),
+                bw * 0.02f, bw * 0.02f, p);
+        p.setShader(null);
+
+        // rim
+        p.setColor(Color.argb(170, 255, 255, 255));
+        c.drawRoundRect(new RectF(mx0 - 1 * dp, my0 - wall * 0.5f, mx1 + 1 * dp, my0 + wall * 0.6f),
+                wall * 0.6f, wall * 0.6f, p);
+        p.setColor(Color.argb(60, 255, 255, 255));
+        c.drawRect(ix0, my0 + wall * 0.6f, ix1, my0 + wall * 1.1f, p);
+
+        // outline
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(1.2f * dp);
+        p.setColor(Color.argb(90, 255, 255, 255));
+        c.drawPath(outer, p);
+        p.setStyle(Paint.Style.FILL);
+        return b;
     }
 
     // ------------------------------------------------------------------ input
@@ -144,107 +313,114 @@ public class BeerView extends View {
             ax = x; ay = y; az = z;
             haveAccel = true;
         }
-        // shake = big difference between raw and smoothed reading
         float dx = x - ax, dy = y - ay, dz = z - az;
         float jolt = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
         long now = System.currentTimeMillis();
         if (jolt > 14f) {
             if (now - lastShakeHit < 700) shakeHits++; else shakeHits = 1;
             lastShakeHit = now;
-            if (shakeHits >= 3 && fill < 0.9f) {
+            if (shakeHits >= 3 && level < FULL * 0.9f) {
                 shakeHits = 0;
-                startRefill();
+                startPour();
             }
         }
-        final float k = 0.15f; // low-pass
+        final float k = 0.12f;
         ax += (x - ax) * k;
         ay += (y - ay) * k;
         az += (z - az) * k;
 
-        // in-screen-plane "up" direction (canvas y points down)
-        float px = ax, py = -ay;
-        float m = (float) Math.sqrt(px * px + py * py);
-        if (m > 1.0f) {
-            targetAngle = (float) Math.atan2(px / m, -py / m);
+        // Surface follows sideways tilt only while the phone is roughly upright,
+        // so it never flips when the phone is tipped back or lying flat.
+        float inPlane = (float) Math.sqrt(ax * ax + ay * ay);
+        if (ay > 0f && inPlane > 2.5f) {
+            float roll = (float) Math.atan2(ax, ay);
+            float lim = (float) Math.toRadians(MAX_SURFACE_TILT);
+            targetAngle = Math.max(-lim, Math.min(lim, roll));
+        } else if (ay <= 0f) {
+            targetAngle *= 0.98f;
         }
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (e.getAction() == MotionEvent.ACTION_DOWN) {
-            if (!refilling && fill < 0.98f) startRefill();
+            if (!pouring && level < FULL * 0.98f) startPour();
             return true;
         }
         return super.onTouchEvent(e);
     }
 
-    private void startRefill() {
-        if (refilling) return;
-        refilling = true;
-        countedThisGlass = false;
+    private void startPour() {
+        if (pouring) return;
+        pouring = true;
+        counted = false;
         sounds.fizz();
     }
 
     // ------------------------------------------------------------------ simulation
 
     private void step(float dt) {
-        // slosh: under-damped spring on the surface angle
-        float diff = wrap(targetAngle - angle);
-        angleVel += (diff * 140f - angleVel * 9f) * dt;
-        angle = wrap(angle + angleVel * dt);
+        time += dt;
+        // gently damped spring: a small slosh, no wild swinging
+        float diff = targetAngle - angle;
+        angleVel += (diff * 70f - angleVel * 12f) * dt;
+        angle += angleVel * dt;
         ux = (float) Math.sin(angle);
         uy = (float) -Math.cos(angle);
-        foamPhase += dt * (1.2f + Math.abs(angleVel) * 0.5f);
+        ripple = ripple * (float) Math.exp(-2.5 * dt) + Math.min(1f, Math.abs(angleVel) * 0.15f) * dt * 6f;
+        ripple = Math.min(ripple, 1f);
 
         drinkRate = 0f;
-        if (refilling) {
-            fill = Math.min(1f, fill + POUR_RATE * dt);
-            foam = Math.min(1f, foam + 0.9f * dt);
-            if (fill >= 1f) {
-                refilling = false;
+        if (pouring) {
+            level = Math.min(FULL, level + POUR_RATE * dt);
+            foam = Math.min(1f, foam + 0.8f * dt);
+            if (level >= FULL) {
+                pouring = false;
                 hintAlpha = hasDrunk ? 0f : 1f;
             }
-        } else if (fill > 0f && haveAccel) {
-            // angle between the phone's top edge and straight up, in degrees
+        } else if (level > 0f && haveAccel) {
             float mag = (float) Math.sqrt(ax * ax + ay * ay + az * az);
             if (mag > 1f) {
-                float c = Math.max(-1f, Math.min(1f, ay / mag));
-                float tilt = (float) Math.toDegrees(Math.acos(c));
-                // a full glass spills sooner than a nearly empty one
-                float threshold = 60f + (1f - fill) * 60f;
-                if (tilt > threshold) {
-                    drinkRate = Math.min(DRINK_MAX, (tilt - threshold) * DRINK_GAIN);
+                // how far the top of the phone is tipped from straight up (any direction)
+                float tilt = (float) Math.toDegrees(Math.acos(Math.max(-1f, Math.min(1f, ay / mag))));
+                float roll = Math.abs((float) Math.toDegrees(angle));
+                float effective = Math.max(roll, tilt - VIEW_TILT);
+                // angle at which beer at this level reaches the rim
+                float w = ix1 - ix0, h = iy1 - iy0;
+                float spill = (float) Math.toDegrees(Math.atan(2f * (1f - level) * h / w)) + 6f;
+                if (effective > spill) {
+                    drinkRate = Math.min(DRINK_MAX, (effective - spill) * DRINK_GAIN);
                 }
             }
             if (drinkRate > 0f) {
                 hasDrunk = true;
-                fill = Math.max(0f, fill - drinkRate * dt);
-                foam = Math.max(0.12f, foam - drinkRate * 1.3f * dt);
-                if (fill <= 0f && !countedThisGlass) {
-                    countedThisGlass = true;
+                level = Math.max(0f, level - drinkRate * dt);
+                foam = Math.max(0.15f, foam - drinkRate * 1.6f * dt);
+                if (level <= 0f && !counted) {
+                    counted = true;
                     beers++;
                     prefs.edit().putInt("beers", beers).apply();
                 }
-            } else if (foam > 0.45f) {
-                foam -= (foam - 0.45f) * 0.04f * dt; // head slowly settles
+            } else if (foam > 0.5f) {
+                foam -= (foam - 0.5f) * 0.05f * dt;
             }
         }
         if (hasDrunk) hintAlpha = Math.max(0f, hintAlpha - dt * 1.5f);
         sounds.glug(drinkRate / DRINK_MAX);
     }
 
-    private static float wrap(float a) {
-        while (a > Math.PI) a -= 2 * Math.PI;
-        while (a < -Math.PI) a += 2 * Math.PI;
-        return a;
-    }
-
     // ------------------------------------------------------------------ geometry
 
-    /** Area of the screen rectangle on the "below" side of the line dot(p,u) = d. */
+    private float dotC(int i) {
+        float x = (i == 1 || i == 2) ? ix1 : ix0;
+        float y = (i >= 2) ? iy1 : iy0;
+        return x * ux + y * uy;
+    }
+
+    /** Area of the inside of the mug lying below the surface line dot(p,u) = d. */
     private float areaBelow(float d) {
-        float[] xs = {0, W, W, 0};
-        float[] ys = {0, 0, H, H};
+        float[] xs = {ix0, ix1, ix1, ix0};
+        float[] ys = {iy0, iy0, iy1, iy1};
         float[] ox = new float[8], oy = new float[8];
         int n = 0;
         for (int i = 0; i < 4; i++) {
@@ -267,19 +443,11 @@ public class BeerView extends View {
         return Math.abs(a) * 0.5f;
     }
 
-    private float minDot() {
-        return Math.min(0f, W * ux) + Math.min(0f, H * uy);
-    }
-
-    private float maxDot() {
-        return Math.max(0f, W * ux) + Math.max(0f, H * uy);
-    }
-
-    /** Surface offset d so the liquid covers `fraction` of the screen. */
-    private float levelFor(float fraction) {
-        float lo = minDot(), hi = maxDot();
-        float target = fraction * W * H;
-        for (int i = 0; i < 28; i++) {
+    private float levelOffset(float fraction) {
+        float lo = Float.MAX_VALUE, hi = -Float.MAX_VALUE;
+        for (int i = 0; i < 4; i++) { float v = dotC(i); lo = Math.min(lo, v); hi = Math.max(hi, v); }
+        float target = fraction * (ix1 - ix0) * (iy1 - iy0);
+        for (int i = 0; i < 26; i++) {
             float mid = (lo + hi) * 0.5f;
             if (areaBelow(mid) < target) lo = mid; else hi = mid;
         }
@@ -293,153 +461,142 @@ public class BeerView extends View {
         long now = System.nanoTime();
         float dt = lastFrame == 0 ? 0.016f : Math.min(0.05f, (now - lastFrame) / 1e9f);
         lastFrame = now;
-        if (W == 0 || H == 0) { if (running) postInvalidateOnAnimation(); return; }
+        if (background == null) { if (running) postInvalidateOnAnimation(); return; }
 
         step(dt);
 
-        canvas.drawRect(0, 0, W, H, bgPaint);
+        canvas.drawBitmap(background, 0, 0, bitmapPaint);
 
-        float tx = -uy, ty = ux;               // surface tangent
-        float d = levelFor(fill);
-        float sx = ux * d, sy = uy * d;        // a point on the surface
-        float L = 3f * (W + H);
-
-        // pouring stream
-        if (refilling) {
-            float sw = 16f * dp + (float) Math.sin(foamPhase * 9) * 2f * dp;
-            canvas.drawRect(W / 2f - sw / 2f, 0, W / 2f + sw / 2f, H, streamPaint);
+        float cx = (ix0 + ix1) / 2f;
+        if (pouring) {
+            float sw = 12f * dp + (float) Math.sin(time * 40) * 1.5f * dp;
+            p.setShader(new LinearGradient(cx - sw / 2, 0, cx + sw / 2, 0,
+                    Color.rgb(200, 120, 10), Color.rgb(250, 195, 60), Shader.TileMode.MIRROR));
+            canvas.drawRect(cx - sw / 2f, 0, cx + sw / 2f, iy1, p);
+            p.setShader(null);
         }
 
-        if (fill > 0.0005f) {
-            // beer body, gradient deeper toward the bottom of the liquid
-            float topX = sx, topY = sy;
-            float botX = ux * minDot(), botY = uy * minDot();
-            beerPaint.setShader(new LinearGradient(topX, topY, botX, botY,
-                    new int[]{Color.rgb(250, 190, 40), Color.rgb(226, 140, 10), Color.rgb(170, 88, 4)},
-                    new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
+        if (level > 0.0005f) {
+            float d = levelOffset(level);
+            float tx = -uy, ty = ux;
+            // closest point on the surface line to the mug's centre line
+            float mcx = cx, mcy = (iy0 + iy1) / 2f;
+            float off = mcx * ux + mcy * uy - d;
+            float sx = mcx - ux * off, sy = mcy - uy * off;
+            float span = (ix1 - ix0) + (iy1 - iy0);
+
+            canvas.save();
+            canvas.clipPath(innerClip);
+
+            // beer body with a wavy surface
+            float deep = iy1;
+            beerPaint.setShader(new LinearGradient(0, sy, 0, deep,
+                    new int[]{Color.rgb(252, 196, 52), Color.rgb(230, 146, 16), Color.rgb(176, 92, 6)},
+                    new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
             path.reset();
-            path.moveTo(sx + tx * L, sy + ty * L);
-            path.lineTo(sx - tx * L, sy - ty * L);
-            path.lineTo(sx - tx * L - ux * L, sy - ty * L - uy * L);
-            path.lineTo(sx + tx * L - ux * L, sy + ty * L - uy * L);
+            float amp = ripple * 5f * dp;
+            float stepS = 8f * dp;
+            boolean first = true;
+            for (float s = -span; s <= span; s += stepS) {
+                float wv = (float) Math.sin(s / (22 * dp) - time * 7f) * amp;
+                float x = sx + tx * s + ux * wv, y = sy + ty * s + uy * wv;
+                if (first) { path.moveTo(x, y); first = false; } else path.lineTo(x, y);
+            }
+            path.lineTo(sx + tx * span - ux * 3 * span, sy + ty * span - uy * 3 * span);
+            path.lineTo(sx - tx * span - ux * 3 * span, sy - ty * span - uy * 3 * span);
             path.close();
             canvas.drawPath(path, beerPaint);
 
             drawBubbles(canvas, d, dt);
-            drawFoam(canvas, sx, sy, tx, ty);
+            drawFoam(canvas, sx, sy, tx, ty, span, amp);
+
+            canvas.restore();
         }
 
-        // glass highlights
-        canvas.drawRect(W * 0.07f, 0, W * 0.11f, H, glassPaint);
-        canvas.drawRect(W * 0.14f, 0, W * 0.155f, H, glassPaint);
-        canvas.drawRect(W * 0.90f, 0, W * 0.915f, H, glassPaint);
-
+        canvas.drawBitmap(glass, 0, 0, bitmapPaint);
         drawText(canvas);
 
         if (running) postInvalidateOnAnimation();
     }
 
-    private void drawFoam(Canvas canvas, float sx, float sy, float tx, float ty) {
-        float thick = (H * 0.10f * foam + 5f * dp) * Math.min(1f, fill * 10f);
+    private void drawFoam(Canvas canvas, float sx, float sy, float tx, float ty, float span, float amp) {
+        float h = iy1 - iy0;
+        float thick = (h * 0.11f * foam + 3f * dp) * Math.min(1f, level * 8f);
         if (thick < 1f) return;
-        // visible span along the tangent
-        float[] cx = {0, W, W, 0}, cy = {0, 0, H, H};
-        float tmin = Float.MAX_VALUE, tmax = -Float.MAX_VALUE;
-        for (int i = 0; i < 4; i++) {
-            float s = (cx[i] - sx) * tx + (cy[i] - sy) * ty;
-            tmin = Math.min(tmin, s);
-            tmax = Math.max(tmax, s);
-        }
-        tmin -= 20 * dp;
-        tmax += 20 * dp;
-        float step = 10f * dp;
-        float amp = thick * 0.18f + 2f * dp;
-
         foamPaint.setShader(new LinearGradient(sx, sy, sx + ux * thick, sy + uy * thick,
-                Color.rgb(238, 220, 175), Color.rgb(255, 250, 238), Shader.TileMode.CLAMP));
+                Color.rgb(236, 214, 165), Color.rgb(255, 251, 240), Shader.TileMode.CLAMP));
         path.reset();
+        float stepS = 7f * dp;
         boolean first = true;
-        for (float s = tmin; s <= tmax; s += step) {
-            float bump = (float) (Math.sin(s / (18 * dp) + foamPhase) * 0.55
-                    + Math.sin(s / (7 * dp) - foamPhase * 1.7) * 0.3
-                    + Math.sin(s / (41 * dp) + foamPhase * 0.4) * 0.4);
-            float h = thick + bump * amp;
-            float x = sx + tx * s + ux * h;
-            float y = sy + ty * s + uy * h;
+        for (float s = -span; s <= span; s += stepS) {
+            float wv = (float) Math.sin(s / (22 * dp) - time * 7f) * amp;
+            float bump = (float) (Math.sin(s / (9 * dp) + time * 0.7) * 0.5
+                    + Math.sin(s / (23 * dp) - time * 0.4) * 0.5) * thick * 0.12f;
+            float hh = thick + wv + bump;
+            float x = sx + tx * s + ux * hh, y = sy + ty * s + uy * hh;
             if (first) { path.moveTo(x, y); first = false; } else path.lineTo(x, y);
         }
-        float back = 2f * dp; // overlap slightly into the beer
-        path.lineTo(sx + tx * tmax - ux * back, sy + ty * tmax - uy * back);
-        path.lineTo(sx + tx * tmin - ux * back, sy + ty * tmin - uy * back);
+        float back = 2f * dp;
+        path.lineTo(sx + tx * span - ux * back, sy + ty * span - uy * back);
+        path.lineTo(sx - tx * span - ux * back, sy - ty * span - uy * back);
         path.close();
         canvas.drawPath(path, foamPaint);
 
-        // a few foam cells
-        Random r = new Random(7);
-        int cells = (int) ((tmax - tmin) / (14 * dp));
+        Random r = new Random(5);
+        int cells = (int) ((ix1 - ix0) / (9 * dp));
         for (int i = 0; i < cells; i++) {
-            float s = tmin + r.nextFloat() * (tmax - tmin);
-            float h = r.nextFloat() * thick * 0.8f;
-            float rad = (1.5f + r.nextFloat() * 3.5f) * dp;
-            canvas.drawCircle(sx + tx * s + ux * h, sy + ty * s + uy * h, rad, foamDotPaint);
+            float s = (r.nextFloat() - 0.5f) * (ix1 - ix0) * 1.2f;
+            float hh = r.nextFloat() * thick * 0.8f;
+            float rad = (1.2f + r.nextFloat() * 2.8f) * dp;
+            canvas.drawCircle(sx + tx * s + ux * hh, sy + ty * s + uy * hh, rad, foamCellPaint);
         }
     }
 
-    private void respawnBubble(int i, float d) {
-        float best = Float.MAX_VALUE, bxv = W / 2f, byv = H;
-        for (int k = 0; k < 4; k++) {
-            float x = rnd.nextFloat() * W, y = rnd.nextFloat() * H;
-            float dot = x * ux + y * uy;
-            if (dot < d - 10 * dp && dot < best) { best = dot; bxv = x; byv = y; }
-        }
-        bx[i] = bxv;
-        by[i] = byv;
-        br[i] = (0.8f + rnd.nextFloat() * 2.4f) * dp;
-        bs[i] = (40f + rnd.nextFloat() * 120f) * dp;
+    private void respawnBubble(int i, float d, boolean anywhere) {
+        float x = ix0 + innerRadius * 0.5f + rnd.nextFloat() * (ix1 - ix0 - innerRadius);
+        float y = anywhere ? iy0 + rnd.nextFloat() * (iy1 - iy0) : iy1 - rnd.nextFloat() * 6 * dp;
+        bx[i] = x;
+        by[i] = y;
+        br[i] = (0.7f + rnd.nextFloat() * 1.8f) * dp;
+        bs[i] = (30f + rnd.nextFloat() * 70f) * dp;
         bp[i] = rnd.nextFloat() * 6.28f;
     }
 
     private void drawBubbles(Canvas canvas, float d, float dt) {
         if (!bubblesInit) {
-            for (int i = 0; i < BUBBLES; i++) {
-                respawnBubble(i, d);
-                // scatter initial heights
-                float x = rnd.nextFloat() * W, y = rnd.nextFloat() * H;
-                if (x * ux + y * uy < d) { bx[i] = x; by[i] = y; }
-            }
+            for (int i = 0; i < BUBBLES; i++) respawnBubble(i, d, true);
             bubblesInit = true;
         }
-        if (fill < 0.02f) return;
-        float tx = -uy, ty = ux;
-        int active = refilling ? BUBBLES : (int) (BUBBLES * (0.5f + 0.5f * fill));
+        if (level < 0.03f) return;
+        int active = pouring ? BUBBLES : (int) (BUBBLES * (0.4f + 0.6f * level / FULL));
         for (int i = 0; i < active; i++) {
-            bp[i] += dt * 5f;
-            float wob = (float) Math.sin(bp[i]) * 10f * dp;
-            bx[i] += (ux * bs[i] + tx * wob) * dt;
-            by[i] += (uy * bs[i] + ty * wob) * dt;
-            float dot = bx[i] * ux + by[i] * uy;
-            if (dot > d - br[i] || bx[i] < -10 || bx[i] > W + 10 || by[i] < -10 || by[i] > H + 10) {
-                respawnBubble(i, d);
+            bp[i] += dt * 4f;
+            // bubbles rise straight up in the real world
+            by[i] += uy * bs[i] * dt;
+            bx[i] += ux * bs[i] * dt + (float) Math.sin(bp[i]) * 4f * dp * dt;
+            if (bx[i] * ux + by[i] * uy > d - br[i] || by[i] < iy0) {
+                respawnBubble(i, d, false);
                 continue;
             }
-            canvas.drawCircle(bx[i], by[i], br[i], bubblePaint);
+            if (bx[i] * ux + by[i] * uy < d) canvas.drawCircle(bx[i], by[i], br[i], bubblePaint);
         }
     }
 
     private void drawText(Canvas canvas) {
         float cx = W / 2f;
-        if (!refilling && fill <= 0f) {
-            canvas.drawText("Cheers! 🍻", cx, H * 0.42f, textPaint);
-            canvas.drawText("Tap or shake to pour another", cx, H * 0.42f + 34 * dp, subTextPaint);
-            canvas.drawText("Beers finished: " + beers, cx, H * 0.42f + 62 * dp, subTextPaint);
-        } else if (!refilling && hintAlpha > 0.01f) {
+        float ty = Math.max(48 * dp, my0 * 0.45f);
+        if (!pouring && level <= 0f) {
+            canvas.drawText("Cheers! 🍻", cx, ty, textPaint);
+            canvas.drawText("Tap or shake to pour another", cx, ty + 30 * dp, subTextPaint);
+            canvas.drawText("Beers finished: " + beers, cx, H - 40 * dp, subTextPaint);
+        } else if (!pouring && hintAlpha > 0.01f) {
             int a = (int) (255 * hintAlpha);
-            subTextPaint.setAlpha(a);
             textPaint.setAlpha(a);
-            canvas.drawText("Tilt to drink 🍺", cx, H * 0.45f, textPaint);
-            canvas.drawText("Tip the top of the phone toward your mouth", cx, H * 0.45f + 32 * dp, subTextPaint);
-            subTextPaint.setAlpha(230);
+            subTextPaint.setAlpha(a);
+            canvas.drawText("Tilt to drink 🍺", cx, ty, textPaint);
+            canvas.drawText("Tip the top of the phone toward your mouth", cx, ty + 30 * dp, subTextPaint);
             textPaint.setAlpha(255);
+            subTextPaint.setAlpha(235);
         }
     }
 
@@ -521,10 +678,10 @@ public class BeerView extends View {
                 int start = (int) (t0 * RATE), len = (int) (dur * RATE);
                 double phase = 0;
                 for (int i = 0; i < len && start + i < n; i++) {
-                    float p = (float) i / len;
-                    float f = f0 + (f1 - f0) * p;
+                    float pp = (float) i / len;
+                    float f = f0 + (f1 - f0) * pp;
                     phase += 2 * Math.PI * f / RATE;
-                    float env = (float) (Math.min(1.0, i / (0.004 * RATE)) * Math.exp(-p * 4));
+                    float env = (float) (Math.min(1.0, i / (0.004 * RATE)) * Math.exp(-pp * 4));
                     buf[start + i] += (float) Math.sin(phase) * env * 0.8f;
                 }
                 t0 += 0.13f + r.nextFloat() * 0.12f;
@@ -540,7 +697,7 @@ public class BeerView extends View {
             for (int i = 0; i < n; i++) {
                 float t = (float) i / n;
                 float white = r.nextFloat() * 2 - 1;
-                float hp = white - prev; // crude high-pass for a hissy fizz
+                float hp = white - prev;
                 prev = white;
                 float env = Math.min(1f, t * 12f) * (1f - t) * (1f - t);
                 float pop = r.nextFloat() < 0.002f ? (r.nextFloat() * 2 - 1) * 1.5f : 0f;
