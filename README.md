@@ -8,14 +8,11 @@ Tap or shake to pour another. It keeps count of the beers you've finished.
 - Plain Java, no libraries, no permissions, no audio files (sounds are generated in code)
 - Android 8.0+ (minSdk 26, targetSdk 34)
 
-## Get the APK (no Android Studio needed)
+## Get the APK
 
-1. Create a new **empty** repository on GitHub (it can be private).
-2. Upload the contents of this folder to it (on github.com use **Add file → Upload files** and drag in everything,
-   including the hidden `.github` folder, or push it with git).
-3. Open the repo's **Actions** tab. The **Build APK** workflow runs on its own (about 3 minutes).
-4. Open the finished run and download **TiltBeer-apk** under *Artifacts*. Unzip it to get `app-release.apk`.
-5. Copy it to your phone, open it and allow "Install unknown apps" for your file manager or browser when asked.
+On your Android phone, open https://github.com/mshenouda-rgb/TiltBeer/releases/download/latest/TiltBeer.apk
+(or the **Releases** section of this repo) and tap **TiltBeer.apk**. Open the download and allow
+"Install unknown apps" when asked. Every push to `main` rebuilds the APK and replaces that release.
 
 ## Build locally instead
 
